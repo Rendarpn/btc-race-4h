@@ -7,10 +7,12 @@
 // fees, slippage and pool impact, so fast signals churn themselves to
 // death -- every active baseline in the kit loses money on the dev window.
 // DRIFTLINE therefore trades only slow regime changes: a long EMA pair
-// (fast 12, slow 36) with a hysteresis band, entered and exited in small
-// chunks so each fill is cheap against the pool depth, with a take-profit
-// that banks half a run, a trailing stop that caps give-back, a cooldown
-// after every full exit, and a hard circuit breaker on equity.
+// (fast 12, slow 36) with a 5 bps hysteresis band, entered and exited in
+// small $125 chunks so each fill is cheap against the pool depth, with a
+// take-profit that banks half a run at +80 bps and then recycles the freed
+// slots back into the trend, a trailing stop that exits everything 40 bps
+// below the highest close since entry, a 6-bar cooldown after every full
+// exit, and a hard 10% equity circuit breaker that stops trading.
 //
 // Money is BigInt micro-USDC everywhere; the trend filter is float64 EMA
 // on closes (IEEE 754, deterministic). No clock, no environment, no
@@ -27,15 +29,15 @@ import {
 
 const SYMBOL = "CBBTC";
 
-// ---- Tuned parameters (see TEST-REPORT.md for the tuning rounds) ----
+// ---- Tuned parameters (final values after offline tuning rounds) ----
 const FAST_SPAN = 12; // EMA spans in bars; tuned inside the design lock's ranges
 const SLOW_SPAN = 36;
 const HYST_BPS = 5; // hysteresis band on the EMA gap, in bps of price
-const CHUNK_QUOTE = 250_000_000n; // $250 per entry chunk (micro-USDC)
-const CHUNKS = 4; // entry chunks per episode (4 x $250 = up to 100% equity)
-const TRAIL_BPS = 50; // trailing stop: exit all when the position falls this far below its peak
+const CHUNK_QUOTE = 125_000_000n; // $125 per entry chunk (micro-USDC)
+const CHUNKS = 8; // entry chunks per episode (8 x $125 = up to 100% equity)
+const TRAIL_BPS = 40; // trailing stop: exit all when the close falls this far below the highest close since entry
 const TP_BPS = 80; // take-profit: bank half the position this far above cost
-const COOLDOWN_BARS = 12; // bars to wait after a full exit before re-entering
+const COOLDOWN_BARS = 6; // bars to wait after a full exit before re-entering
 const BREAKER_BPS = 1000; // circuit breaker: stop trading if equity falls 10% below its peak
 const MAX_SLIPPAGE_BPS = 100; // 1% past the close the order was decided on
 
@@ -54,7 +56,7 @@ let entryChunks = 0; // buy chunks placed in the current entry episode
 let exitChunks = 0; // sell chunks placed in the current exit episode
 let exitTotalQty = 0n; // position size when the chunked exit started
 let tpTaken = false; // take-profit already banked in this episode
-let peakPosValue = 0n; // highest position value (at a close) since entry
+let peakClose = 0n; // highest close (raw price units) since entry: the trailing stop trails the PRICE, not the position value -- after a partial sell the position value drops by the sold share, which must never trip the stop
 let cooldown = 0; // bars left before re-entry is allowed
 let stopped = false; // circuit breaker tripped: never trade again
 let peakEquity = 0n; // highest equity (at a close) seen so far
@@ -136,9 +138,10 @@ await runBars({
       exitChunks = 0;
       exitTotalQty = 0n;
       tpTaken = false;
-      peakPosValue = 0n;
-    } else if (value > peakPosValue) {
-      peakPosValue = value;
+      peakClose = 0n;
+    } else {
+      const close = state.close(SYMBOL);
+      if (close !== null && close > peakClose) peakClose = close;
     }
 
     const orders: (BuyInput | SellInput)[] = [];
@@ -147,8 +150,13 @@ await runBars({
     if (qty > 0n) {
       // ---- Holding: take-profit, trailing stop, trend exit ----
       // Take-profit: bank half the position once it is TP_BPS above cost.
+      // Then recycle: free two chunk slots and wait out the cooldown, so a
+      // trend that keeps running can be re-bought and banked again, instead
+      // of the book sitting half-empty through a rally.
       if (!tpTaken && value * 10_000n >= cost * (10_000n + BigInt(TP_BPS))) {
         tpTaken = true;
+        entryChunks = CHUNKS - 2;
+        cooldown = COOLDOWN_BARS;
         const quarter = qty / 4n;
         orders.push(
           { side: "sell", symbol: SYMBOL, qty: quarter, max_slippage_bps: MAX_SLIPPAGE_BPS },
@@ -156,8 +164,10 @@ await runBars({
         );
         return orders;
       }
-      // Trailing stop: the position fell TRAIL_BPS below its peak -- sell all.
-      if (peakPosValue > 0n && value * 10_000n < peakPosValue * (10_000n - BigInt(TRAIL_BPS))) {
+      // Trailing stop: the close fell TRAIL_BPS below the highest close
+      // since entry -- sell all that is left.
+      const close = state.close(SYMBOL);
+      if (close !== null && peakClose > 0n && close * 10_000n < peakClose * (10_000n - BigInt(TRAIL_BPS))) {
         const half = qty / 2n;
         orders.push(
           { side: "sell", symbol: SYMBOL, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS },
@@ -166,7 +176,7 @@ await runBars({
         cooldown = COOLDOWN_BARS;
         return orders;
       }
-      // Trend flipped down: exit in 4 chunks, one per bar, 25% each.
+      // Trend flipped down: exit in chunks, one per bar.
       if (trend === -1) {
         if (exitChunks === 0) exitTotalQty = qty;
         exitChunks += 1;
@@ -175,21 +185,28 @@ await runBars({
           cooldown = COOLDOWN_BARS;
         } else {
           const chunk = exitTotalQty / BigInt(CHUNKS);
-          const sellQty = chunk < qty ? chunk : qty;
+          let sellQty = chunk < qty ? chunk : qty;
+          // A sell under the minimum notional is rejected -- unless it
+          // empties the position, which is exempt. So a chunk that shrank
+          // below $100 sells everything that is left instead.
+          if (sellQty < qty && state.value(SYMBOL, sellQty) < minNotional) sellQty = qty;
           if (sellQty > 0n) {
             orders.push({ side: "sell", symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           }
         }
         return orders;
       }
-      // Trend still up and the book is not full yet: keep building.
-      if (trend === 1 && entryChunks < CHUNKS) {
+      // Trend still up and the book is not full yet: keep building, once
+      // the cooldown (set by a take-profit recycle or a full exit) is over.
+      // When the recycled chunks are back in, the take-profit arms again.
+      if (trend === 1 && cooldown === 0 && entryChunks < CHUNKS) {
         const room = state.weightRoom(SYMBOL);
         let slice = CHUNK_QUOTE < room ? CHUNK_QUOTE : room;
         if (slice > state.cash) slice = state.cash;
         if (slice >= minNotional) {
           orders.push({ side: "buy", symbol: SYMBOL, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
           entryChunks += 1;
+          if (entryChunks >= CHUNKS) tpTaken = false;
         }
         return orders;
       }

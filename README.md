@@ -6,7 +6,7 @@
 
 DRIFTLINE: a slow trend-following cbBTC scalping bot for make.fun's "BTC scalp race on 1-minute bars" bounty. It trades Coinbase Wrapped BTC against USDC on 1-minute on-chain bars with $1,000 of paper money — simulation only, no real money is traded.
 
-The strategy: a long EMA pair (fast 12, slow 36) with a 5 bps hysteresis band reads the regime; entries and exits are chunked into small orders so each fill stays cheap against the pool depth; a take-profit banks half a run at +80 bps over cost, a trailing stop exits everything at -50 bps below the position peak, a 12-bar cooldown follows every full exit, and a 10% equity circuit breaker stops trading for the rest of the window. See TEST-REPORT.md for the backtest numbers.
+The strategy: a long EMA pair (fast 12, slow 36) with a 5 bps hysteresis band reads the regime; entries and exits are chunked into small orders so each fill stays cheap against the pool depth; a take-profit banks half a run at +80 bps over cost, a trailing stop exits everything when the close falls 40 bps below the highest close since entry, a 6-bar cooldown follows every full exit, and a 10% equity circuit breaker stops trading for the rest of the window. See TEST-REPORT.md for the backtest numbers.
 
 ## Run it
 
